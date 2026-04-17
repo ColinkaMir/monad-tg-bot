@@ -1,0 +1,19 @@
+[Unit]
+Description=MonatTGbot Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=monat
+Group=monat
+WorkingDirectory=/opt/monat-tg-bot
+EnvironmentFile=/opt/monat-tg-bot/.env
+ExecStart=/opt/monat-tg-bot/.venv/bin/python -m app.workers.run
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
+

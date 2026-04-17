@@ -1,0 +1,18 @@
+[Unit]
+Description=MonatTGbot API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=monat
+Group=monat
+WorkingDirectory=/opt/monat-tg-bot
+EnvironmentFile=/opt/monat-tg-bot/.env
+ExecStart=/opt/monat-tg-bot/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

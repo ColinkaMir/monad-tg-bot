@@ -1,0 +1,122 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: monat_tg_bot
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d monat_tg_bot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  migrate:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_NAME: MonatTGbot
+      APP_DEBUG: "true"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-replace-me}
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/monat_tg_bot
+      REDIS_URL: redis://redis:6379/0
+      DEFAULT_NETWORK: mainnet
+      DEFAULT_TIMEZONE: UTC
+      RPC_TIMEOUT_SECONDS: 10
+      REFERENCE_RPC_URL: ${REFERENCE_RPC_URL:-}
+      STAKING_PRECOMPILE_ADDRESS: ${STAKING_PRECOMPILE_ADDRESS:-0x0000000000000000000000000000000000001000}
+      WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-30}
+      NOTIFICATION_POLL_SECONDS: ${NOTIFICATION_POLL_SECONDS:-10}
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_NAME: MonatTGbot
+      APP_DEBUG: "true"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-replace-me}
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/monat_tg_bot
+      REDIS_URL: redis://redis:6379/0
+      DEFAULT_NETWORK: mainnet
+      DEFAULT_TIMEZONE: UTC
+      RPC_TIMEOUT_SECONDS: 10
+      REFERENCE_RPC_URL: ${REFERENCE_RPC_URL:-}
+      STAKING_PRECOMPILE_ADDRESS: ${STAKING_PRECOMPILE_ADDRESS:-0x0000000000000000000000000000000000001000}
+      WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-30}
+      NOTIFICATION_POLL_SECONDS: ${NOTIFICATION_POLL_SECONDS:-10}
+    ports:
+      - "8000:8000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  bot:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_NAME: MonatTGbot
+      APP_DEBUG: "true"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-replace-me}
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/monat_tg_bot
+      REDIS_URL: redis://redis:6379/0
+      DEFAULT_NETWORK: mainnet
+      DEFAULT_TIMEZONE: UTC
+      RPC_TIMEOUT_SECONDS: 10
+      REFERENCE_RPC_URL: ${REFERENCE_RPC_URL:-}
+      STAKING_PRECOMPILE_ADDRESS: ${STAKING_PRECOMPILE_ADDRESS:-0x0000000000000000000000000000000000001000}
+      WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-30}
+      NOTIFICATION_POLL_SECONDS: ${NOTIFICATION_POLL_SECONDS:-10}
+    command: ["python", "-m", "app.bot.run"]
+
+  worker:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_NAME: MonatTGbot
+      APP_DEBUG: "true"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-replace-me}
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/monat_tg_bot
+      REDIS_URL: redis://redis:6379/0
+      DEFAULT_NETWORK: mainnet
+      DEFAULT_TIMEZONE: UTC
+      RPC_TIMEOUT_SECONDS: 10
+      REFERENCE_RPC_URL: ${REFERENCE_RPC_URL:-}
+      STAKING_PRECOMPILE_ADDRESS: ${STAKING_PRECOMPILE_ADDRESS:-0x0000000000000000000000000000000000001000}
+      WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-30}
+      NOTIFICATION_POLL_SECONDS: ${NOTIFICATION_POLL_SECONDS:-10}
+    command: ["python", "-m", "app.workers.run"]
+
+volumes:
+  postgres_data:
+  redis_data:
