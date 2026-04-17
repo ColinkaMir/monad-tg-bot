@@ -1,220 +1,196 @@
-# Техническая архитектура Telegram-бота для мониторинга Monad
+# Technical Architecture: MonatTGbot
 
-## 1. Цель документа
+## 1. Purpose
 
-Этот документ переводит продуктовое ТЗ в инженерную архитектуру:
+This document translates the product specification into an engineering architecture for a Telegram-native monitoring platform focused on Monad validators, delegators, and RPC endpoints.
 
-- какие сервисы и модули нужны;
-- как хранить сущности и состояние;
-- как читать данные из Monad;
-- как вычислять алерты;
-- как масштабировать систему без дублей и спама.
+It covers:
+- system boundaries;
+- major runtime components;
+- data model;
+- normalized state collection;
+- diff and event generation;
+- alert delivery;
+- deployment and scaling considerations.
 
-Документ рассчитан на MVP с учетом расширения в сторону:
+## 2. Architecture principles
 
-- private node agent;
-- web dashboard;
-- multi-tenant мониторинга;
-- платных тарифов и командных аккаунтов.
+### 2.1. Official data first
 
-## 2. Архитектурные принципы
+Primary sources:
+- Monad JSON-RPC
+- Monad staking precompile via `eth_call`
+- Monad upgrade instructions
+- Monad changelog / official release metadata
 
-### 2.1. Source of truth
+Secondary sources:
+- explorers
+- public APIs
+- community dashboards
 
-Для on-chain и staking-состояния приоритетный источник:
+Primary rule:
+- use official RPC and staking state as the source of truth whenever practical.
 
-- Monad JSON-RPC;
-- staking precompile через `eth_call`.
+### 2.2. Poll snapshots, then generate events
 
-Для release/update-событий:
+The MVP architecture is snapshot-driven:
+1. collect normalized state
+2. store current snapshot
+3. compare with previous snapshot
+4. generate domain events
+5. apply user alert rules
+6. deliver notifications
 
-- официальные Monad upgrade instructions;
-- официальный changelog.
+This avoids over-coupling alert logic directly into readers and workers.
 
-Для enrichment и fallback:
+### 2.3. Separate domains
 
-- explorer/indexer;
-- gmonads public API;
-- иные community APIs.
-
-### 2.2. Event-driven поверх polling
-
-В MVP система работает по модели:
-
-- периодический сбор снэпшотов;
-- дифф текущего и предыдущего состояния;
-- генерация доменных событий;
-- фильтрация по правилам пользователя;
-- отправка Telegram-уведомлений.
-
-### 2.3. Разделение доменов
-
-Система делится на три предметных потока:
-
+The system has three main monitoring domains:
 - `rpc_monitoring`
 - `validator_monitoring`
 - `staking_monitoring`
 
-Они используют разные идентификаторы, но могут связываться в одну логическую карточку пользователя.
+These domains can use different identifiers and polling cadences while still being grouped into one user-facing watch experience.
 
-### 2.4. Идемпотентность
+### 2.4. Idempotent event delivery
 
-Система обязана:
+The system must:
+- deduplicate equivalent events;
+- allow retries without duplicate user notifications;
+- separate raw state changes from alert delivery state.
 
-- не дублировать одинаковые события;
-- уметь безопасно повторять failed jobs;
-- хранить ключи дедупликации;
-- отправлять recovery-уведомления только после подтвержденного восстановления.
-
-## 3. Контекст системы
+## 3. High-level system
 
 ```mermaid
 flowchart LR
     user["Telegram User"] --> tg["Telegram Bot"]
-    tg --> api["Control API / Bot Backend"]
+    tg --> api["Control API"]
     api --> db["PostgreSQL"]
-    api --> redis["Redis / Queue"]
+    api --> redis["Redis"]
 
     redis --> scheduler["Scheduler"]
     redis --> workers["Monitoring Workers"]
     workers --> rpc["Monad RPC / Staking Precompile"]
-    workers --> ext["Explorer / gmonads / Changelog"]
+    workers --> aux["Upgrade Metadata / Secondary Sources"]
 
     workers --> db
     workers --> notifier["Notification Engine"]
     notifier --> tg
 ```
 
-## 4. Высокоуровневая схема компонентов
+## 4. Runtime components
 
-### 4.1. Telegram Bot Layer
+### 4.1. Telegram bot layer
 
-Отвечает за:
+Responsibilities:
+- commands and callback handling;
+- basic FSM conversations;
+- watch creation flow;
+- alert rule controls;
+- rendering watch status;
+- receiving delivery requests from notifier.
 
-- прием команд и callback queries;
-- FSM-диалоги;
-- отображение статуса подписок;
-- настройку правил алертов;
-- доставку уведомлений.
-
-Рекомендуемый стек:
-
+Recommended stack:
 - `aiogram` 3.x
 
 ### 4.2. Control API
 
-Отвечает за:
+Responsibilities:
+- CRUD for watches and alert rules;
+- input validation;
+- entity resolution;
+- watch status endpoints;
+- internal endpoints used by worker-driven flows.
 
-- CRUD над подписками;
-- валидацию сущностей;
-- резолв пользовательского ввода;
-- управление alert rules;
-- выдачу текущего статуса;
-- внутренние API для workers и notifier.
-
-Рекомендуемый стек:
-
+Recommended stack:
 - `FastAPI`
 
 ### 4.3. Scheduler
 
-Отвечает за:
+Responsibilities:
+- determine which entities are due for a check;
+- enqueue jobs by entity type;
+- reschedule failed or deferred work;
+- enforce source-aware pacing.
 
-- планирование проверок по типам сущностей;
-- распределение задач по очередям;
-- requeue failed jobs;
-- rate limiting по источникам данных.
+MVP options:
+- in-process `APScheduler`
+- or Redis-backed periodic job dispatch
 
-Для MVP допускаются 2 варианта:
+### 4.4. Monitoring workers
 
-- `APScheduler` внутри backend-процесса;
-- `Celery Beat` / периодические задачи через Redis.
+Responsibilities:
+- execute due checks;
+- talk to Monad RPC / staking precompile;
+- build normalized snapshots;
+- persist snapshots;
+- trigger diff/event generation.
 
-Рекомендация:
-
-- если нужен быстрый запуск, начать с `APScheduler`;
-- если ожидается рост нагрузки и несколько worker-процессов, переходить на `Celery + Redis`.
-
-### 4.4. Monitoring Workers
-
-Асинхронные процессы, которые:
-
-- читают задания из очереди;
-- обращаются к Monad RPC / staking precompile;
-- строят normalized snapshot;
-- сравнивают snapshot с предыдущим;
-- генерируют доменные события.
-
-Типы worker-очередей:
-
+Logical queues:
 - `rpc_health_queue`
 - `validator_state_queue`
 - `delegator_state_queue`
 - `upgrade_watch_queue`
 - `notify_queue`
 
-### 4.5. Diff Engine
+### 4.5. Diff engine
 
-Логика сравнения состояний:
+Responsibilities:
+- compare previous and current normalized state;
+- derive meaningful domain events;
+- keep event generation stable and deterministic.
 
-- текущее состояние;
-- предыдущее состояние;
-- доменные правила изменения;
-- suppression / cooldown.
+The diff engine should be a shared application module rather than duplicated inside each reader.
 
-Diff engine должен быть отдельным прикладным модулем, а не размазан по workers.
+### 4.6. Notification engine
 
-### 4.6. Notification Engine
+Responsibilities:
+- render outbound messages;
+- apply cooldown and suppression rules;
+- deduplicate deliveries;
+- retry Telegram failures;
+- send recovery notifications where appropriate.
 
-Отвечает за:
+## 5. Recommended stack
 
-- рендеринг уведомлений;
-- дедупликацию отправок;
-- Telegram retry policy;
-- поддержание cooldown;
-- отправку recovery-событий.
-
-## 5. Рекомендуемый стек
-
-### 5.1. Язык и backend
+### 5.1. Application
 
 - Python 3.11+
-- `FastAPI`
-- `aiogram`
-- `SQLAlchemy 2.x`
-- `Alembic`
-- `httpx`
-- `pydantic`
+- FastAPI
+- aiogram
+- SQLAlchemy 2.x
+- Alembic
+- httpx
+- pydantic
 
-### 5.2. Хранение и очередь
+### 5.2. Storage and queue
 
-- `PostgreSQL`
-- `Redis`
+- PostgreSQL
+- Redis
 
-### 5.3. Джобы
+### 5.3. Jobs
 
-- MVP: `APScheduler`
-- Scale-ready: `Celery` или `RQ`
+- MVP: APScheduler
+- scale-oriented: Celery / RQ / dedicated queue workers
 
 ### 5.4. Observability
 
-- `structlog` или стандартный JSON logging
-- `Prometheus` metrics
-- `Sentry`
+- structured logging
+- Prometheus metrics
+- optional Sentry integration
 
-## 6. Логическая модель сущностей
+## 6. Domain model
 
-### 6.1. Почему нужен не один id
+### 6.1. Why not one universal identifier
 
-Для одного пользователя может существовать одна "карточка мониторинга", включающая:
+Different monitoring objects naturally use different identifiers:
+- validator: `validatorId`
+- delegator: `address`
+- RPC: `rpc_url`
 
-- валидатор по `validatorId`;
-- делегатор по `address`;
-- нода по `rpc_url`.
+The system should preserve those shapes and optionally group them under a single logical user-facing watch group.
 
-Поэтому архитектура должна хранить не просто list of watches, а поддерживать grouping.
-
-### 6.2. Основные доменные сущности
+### 6.2. Main entities
 
 - `User`
 - `TelegramChat`
@@ -227,9 +203,7 @@ Diff engine должен быть отдельным прикладным мод
 - `SourceHealth`
 - `JobLease`
 
-## 7. Модель данных
-
-Ниже приведена рекомендуемая структура таблиц для MVP+.
+## 7. Suggested data model
 
 ### 7.1. users
 
@@ -239,81 +213,83 @@ Diff engine должен быть отдельным прикладным мод
 - `language_code` text nullable
 - `timezone` text default `UTC`
 - `is_active` boolean
-- `created_at` timestamptz
-- `updated_at` timestamptz
+- `created_at`
+- `updated_at`
 
 ### 7.2. telegram_chats
 
 - `id` UUID PK
-- `user_id` UUID FK users.id
+- `user_id` UUID FK
 - `telegram_chat_id` bigint unique
 - `chat_type` text
 - `is_active` boolean
-- `created_at` timestamptz
+- `created_at`
 
 ### 7.3. watch_groups
 
-Логическая карточка наблюдения.
+Logical grouping for related entities.
 
-- `id` UUID PK
-- `user_id` UUID FK users.id
-- `network` text
-- `label` text
-- `description` text nullable
-- `is_active` boolean
-- `created_at` timestamptz
-- `updated_at` timestamptz
+Example:
+- label: `My Monad Validator`
+- grouped entities:
+  - validator id
+  - delegator address
+  - RPC URL
 
-Пример:
-
-- `label = "My Monad Validator"`
-- внутри группы живут 3 сущности: validator, delegator, rpc
+Fields:
+- `id`
+- `user_id`
+- `network`
+- `label`
+- `description`
+- `is_active`
+- `created_at`
+- `updated_at`
 
 ### 7.4. watched_entities
 
-- `id` UUID PK
-- `watch_group_id` UUID FK watch_groups.id nullable
-- `user_id` UUID FK users.id
-- `entity_type` text
-- `network` text
-- `label` text nullable
-- `validator_id` numeric nullable
-- `address` text nullable
-- `rpc_url` text nullable
-- `source_meta_json` jsonb
-- `status` text
-- `last_checked_at` timestamptz nullable
-- `last_ok_at` timestamptz nullable
-- `check_interval_seconds` integer
-- `is_active` boolean
-- `created_at` timestamptz
-- `updated_at` timestamptz
+Fields:
+- `id`
+- `watch_group_id`
+- `user_id`
+- `entity_type`
+- `network`
+- `label`
+- `validator_id`
+- `address`
+- `rpc_url`
+- `source_meta_json`
+- `status`
+- `last_checked_at`
+- `last_ok_at`
+- `check_interval_seconds`
+- `is_active`
+- `created_at`
+- `updated_at`
 
-Индексы:
-
-- unique partial на `(network, validator_id, user_id)` where `validator_id is not null`
-- unique partial на `(network, address, user_id)` where `address is not null`
-- unique partial на `(network, rpc_url, user_id)` where `rpc_url is not null`
-- индекс на `(entity_type, status, last_checked_at)`
+Recommended uniqueness:
+- `(network, validator_id, user_id)` where validator id exists
+- `(network, address, user_id)` where address exists
+- `(network, rpc_url, user_id)` where rpc_url exists
 
 ### 7.5. alert_rules
 
-- `id` UUID PK
-- `user_id` UUID FK users.id
-- `entity_id` UUID FK watched_entities.id
-- `alert_type` text
-- `severity` text
-- `is_enabled` boolean
-- `cooldown_seconds` integer
-- `threshold_value_numeric` numeric nullable
-- `threshold_percent_numeric` numeric nullable
-- `threshold_text` text nullable
-- `config_json` jsonb
-- `created_at` timestamptz
-- `updated_at` timestamptz
+Fields:
+- `id`
+- `user_id`
+- `entity_id`
+- `alert_type`
+- `severity`
+- `is_enabled`
+- `cooldown_seconds`
+- `threshold_value_numeric`
+- `threshold_percent_numeric`
+- `threshold_text`
+- `config_json`
+- `created_at`
+- `updated_at`
 
-Примеры `alert_type`:
-
+Examples:
 - `rpc_offline`
 - `rpc_lag`
 - `rpc_outdated_version`
@@ -325,91 +301,82 @@ Diff engine должен быть отдельным прикладным мод
 
 ### 7.6. entity_snapshots
 
-- `id` UUID PK
-- `entity_id` UUID FK watched_entities.id
-- `snapshot_type` text
-- `collected_at` timestamptz
-- `block_number` numeric nullable
-- `epoch_number` numeric nullable
-- `payload_json` jsonb
-- `payload_hash` text
-- `source_name` text
-- `source_latency_ms` integer nullable
-- `is_success` boolean
-- `error_code` text nullable
-- `error_message` text nullable
-
-Индексы:
-
-- `(entity_id, collected_at desc)`
-- `(entity_id, payload_hash)`
+Fields:
+- `id`
+- `entity_id`
+- `snapshot_type`
+- `collected_at`
+- `block_number`
+- `epoch_number`
+- `payload_json`
+- `payload_hash`
+- `source_name`
+- `source_latency_ms`
+- `is_success`
+- `error_code`
+- `error_message`
 
 ### 7.7. domain_events
 
-Сырые доменные события после diff, до применения пользовательских правил.
+Raw domain events produced after diffing snapshots, before applying user-specific alert filtering.
 
-- `id` UUID PK
-- `entity_id` UUID FK watched_entities.id
-- `watch_group_id` UUID FK watch_groups.id nullable
-- `event_type` text
-- `event_key` text unique
-- `severity` text
-- `state` text
-- `title` text
-- `body` text
-- `previous_payload_json` jsonb nullable
-- `current_payload_json` jsonb
-- `occurred_at` timestamptz
-- `resolved_at` timestamptz nullable
-- `created_at` timestamptz
+Fields:
+- `id`
+- `entity_id`
+- `watch_group_id`
+- `event_type`
+- `event_key`
+- `severity`
+- `state`
+- `title`
+- `body`
+- `previous_payload_json`
+- `current_payload_json`
+- `occurred_at`
+- `resolved_at`
+- `created_at`
 
-`event_key` нужен для идемпотентности, например:
-
-- `rpc_offline:entity_id:status_from_up_to_down:2026-04-16T10:31`
-- `delegation_changed:entity_id:validator_128:block_123456`
+`event_key` is required for idempotency.
 
 ### 7.8. alert_deliveries
 
-- `id` UUID PK
-- `event_id` UUID FK domain_events.id
-- `alert_rule_id` UUID FK alert_rules.id
-- `telegram_chat_id` bigint
-- `delivery_key` text unique
-- `status` text
-- `attempts` integer
-- `telegram_message_id` bigint nullable
-- `sent_at` timestamptz nullable
-- `created_at` timestamptz
+Fields:
+- `id`
+- `event_id`
+- `alert_rule_id`
+- `telegram_chat_id`
+- `delivery_key`
+- `status`
+- `attempts`
+- `telegram_message_id`
+- `sent_at`
+- `created_at`
 
 ### 7.9. source_health
 
-Техническая таблица для мониторинга источников.
-
-- `id` UUID PK
-- `source_name` text
-- `network` text
-- `status` text
-- `last_ok_at` timestamptz
-- `last_error_at` timestamptz nullable
-- `error_message` text nullable
-- `updated_at` timestamptz
+Tracks source quality and availability:
+- `source_name`
+- `network`
+- `status`
+- `last_ok_at`
+- `last_error_at`
+- `error_message`
+- `updated_at`
 
 ### 7.10. job_leases
 
-Для безопасной работы нескольких worker-процессов.
+Used for safe concurrency when multiple workers exist:
+- `job_type`
+- `entity_id`
+- `lease_key`
+- `leased_until`
+- `worker_id`
+- `created_at`
+- `updated_at`
 
-- `id` UUID PK
-- `job_type` text
-- `entity_id` UUID nullable
-- `lease_key` text unique
-- `leased_until` timestamptz
-- `worker_id` text
-- `created_at` timestamptz
-- `updated_at` timestamptz
+## 8. Normalized snapshot formats
 
-## 8. Нормализованные типы снапшотов
-
-Чтобы diff engine был стабильным, каждый reader должен возвращать normalized payload.
+All monitors should emit normalized payloads.
 
 ### 8.1. RPC snapshot
 
@@ -473,132 +440,84 @@ Diff engine должен быть отдельным прикладным мод
 }
 ```
 
-## 9. Сервисные модули
+## 9. Service modules
 
-### 9.1. `entity_resolver`
+### 9.1. entity_resolver
 
-Задачи:
+Tasks:
+- detect input type;
+- normalize address / URL;
+- extract validator id from text or explorer links;
+- validate minimum input shape.
 
-- определить тип пользовательского ввода;
-- нормализовать адрес / URL;
-- извлечь `validatorId` из текста или explorer URL;
-- проверить минимальную валидность сущности.
-
-Интерфейс:
-
+Contract:
 - `resolve_input(raw_text, network) -> ResolvedEntityCandidate`
 
-### 9.2. `rpc_client`
+### 9.2. rpc_client
 
-Обертка над Monad JSON-RPC:
-
+Wrapper over Monad JSON-RPC:
 - `eth_blockNumber`
 - `eth_syncing`
 - `web3_clientVersion`
 - `eth_chainId`
-- дополнительные методы при необходимости
+- additional methods if needed
 
-Требования:
+Requirements:
+- timeout
+- retry with backoff
+- structured errors
+- latency measurement
 
-- timeout;
-- retry with backoff;
-- structured errors;
-- latency measurement.
+### 9.3. staking_reader
 
-### 9.3. `staking_reader`
+Wrapper over Monad staking precompile.
 
-Обертка над staking precompile.
-
-Функции:
-
+Example methods:
 - `get_validator(validator_id)`
 - `get_delegator(validator_id, address)`
 - `get_delegations(address, start_validator_id)`
 - `get_delegators(validator_id, start_delegator)`
 - `get_withdrawal_request(validator_id, address, withdraw_id)`
 
-Важный нюанс:
+### 9.4. rpc_monitor
 
-- методы чтения здесь работают через `CALL`/`eth_call`, а не через локальную модель SQL.
+Produces RPC snapshots and events such as:
+- `rpc_offline`
+- `rpc_recovered`
+- `rpc_lag_started`
+- `rpc_lag_resolved`
+- `rpc_version_mismatch`
 
-### 9.4. `validator_monitor`
+### 9.5. validator_monitor
 
-Собирает validator snapshot и вычисляет:
+Produces validator snapshots and events such as:
+- set membership changes
+- total stake changes
+- validator performance degradation
 
-- membership в execution/consensus/snapshot set;
-- изменение total stake;
-- изменение числа делегаторов;
-- performance decline;
-- risk signals.
+### 9.6. delegator_monitor
 
-### 9.5. `delegator_monitor`
+Produces delegator snapshots and events such as:
+- delegation created
+- delegation increased / decreased
+- withdrawal detected / changed
+- rewards changes
 
-Собирает delegator snapshot и вычисляет:
+### 9.7. reference_network_state
 
-- новые делегации;
-- изменение сумм;
-- undelegation;
-- maturity withdrawal;
-- rewards delta;
-- compound-related изменения.
+Stores the shared reference state used for lag and version comparison:
+- `network`
+- `reference_block_number`
+- `reference_epoch`
+- `required_client_version`
+- `release_url`
+- `updated_at`
 
-### 9.6. `rpc_monitor`
+This should be centralized rather than recomputed independently inside each worker.
 
-Собирает RPC snapshot и вычисляет:
+## 10. Main sequences
 
-- online/offline;
-- lag vs reference network height;
-- syncing status;
-- version mismatch;
-- chain mismatch.
-
-### 9.7. `reference_network_state`
-
-Отдельный модуль, который хранит эталонный network state:
-
-- latest known block;
-- latest known epoch;
-- required client version;
-- release metadata.
-
-Это нужно, чтобы не дергать внешние источники для каждого watched RPC отдельно.
-
-### 9.8. `diff_engine`
-
-На вход:
-
-- `previous_snapshot`
-- `current_snapshot`
-- `entity_type`
-
-На выход:
-
-- список `DomainEventDraft`
-
-### 9.9. `rule_evaluator`
-
-Применяет пользовательские настройки:
-
-- пороги;
-- cooldown;
-- quiet hours;
-- only increase / only decrease;
-- threshold in MON;
-- threshold in percent.
-
-### 9.10. `notification_renderer`
-
-Формирует:
-
-- title;
-- body;
-- inline keyboard;
-- severity marker;
-- recovery message.
-
-## 10. Потоки данных
-
-### 10.1. Добавление нового объекта
+### 10.1. Add watch flow
 
 ```mermaid
 sequenceDiagram
@@ -609,14 +528,14 @@ sequenceDiagram
     participant DB as PostgreSQL
 
     U->>B: /add + input
-    B->>API: create draft entity
+    B->>API: create draft
     API->>R: resolve input
-    R-->>API: entity candidate
-    API->>DB: save watched_entity
+    R-->>API: resolved candidate
+    API->>DB: save watched entity
     API-->>B: confirmation + default alerts
 ```
 
-### 10.2. Проверка RPC
+### 10.2. RPC check flow
 
 ```mermaid
 sequenceDiagram
@@ -628,15 +547,15 @@ sequenceDiagram
     participant N as Notification Engine
 
     S->>W: check entity
-    W->>RPC: eth_blockNumber / eth_syncing / web3_clientVersion
-    RPC-->>W: rpc state
+    W->>RPC: fetch RPC state
+    RPC-->>W: current state
     W->>DB: save snapshot
     W->>D: compare previous/current
     D-->>W: domain events
-    W->>N: enqueue matched events
+    W->>N: enqueue matched alerts
 ```
 
-### 10.3. Проверка делегатора
+### 10.3. Delegator check flow
 
 ```mermaid
 sequenceDiagram
@@ -647,91 +566,57 @@ sequenceDiagram
     participant D as Diff Engine
     participant N as Notification Engine
 
-    S->>W: check delegator entity
-    W->>ST: getDelegations(address, startValId)
-    W->>ST: getWithdrawalRequest(...)
+    S->>W: check delegator
+    W->>ST: read delegations and withdrawals
     ST-->>W: staking state
-    W->>DB: save normalized snapshot
+    W->>DB: save snapshot
     W->>D: compare previous/current
     D-->>W: delegation events
     W->>N: enqueue notifications
 ```
 
-## 11. Планировщик и очереди
+## 11. Scheduling and queue strategy
 
-### 11.1. Частоты опроса
+### 11.1. Suggested polling intervals
 
-- `rpc`: 30-60 секунд
-- `validator`: 60-300 секунд
-- `delegator`: 120-600 секунд
-- `upgrade metadata`: 900-3600 секунд
+- RPC: 30-60 seconds
+- validator: 60-300 seconds
+- delegator: 120-600 seconds
+- upgrade metadata: 900-3600 seconds
 
-### 11.2. Job strategy
+### 11.2. Job model
 
-Для каждого `watched_entity` scheduler создает lightweight job:
-
+Each due entity produces a lightweight job:
 - `job_type`
 - `entity_id`
 - `scheduled_at`
 - `priority`
 
-При росте нагрузки удобно переходить на модель:
-
-- scheduler только выставляет due jobs;
-- workers atomically claim jobs;
-- lease ограничивает параллельную двойную обработку одной сущности.
+At scale:
+- scheduler marks due jobs
+- workers claim jobs atomically
+- leases prevent double-processing
 
 ### 11.3. Backpressure
 
-Если источник деградирует:
+If a source degrades:
+- reduce polling frequency
+- mark the source as degraded
+- avoid mass false-positive outage alerts
+- use fallback sources when appropriate
 
-- уменьшаем частоту опроса;
-- выставляем `source_health = degraded`;
-- временно не отправляем ложные массовые offline alerts;
-- используем quorum/fallback источники для подтверждения.
+## 12. Event detection
 
-## 12. Reference network state
+### 12.1. RPC events
 
-Чтобы корректно считать `lag`, нужен отдельный эталон состояния сети.
-
-### 12.1. Что хранить
-
-- `network`
-- `reference_block_number`
-- `reference_epoch`
-- `required_client_version`
-- `release_url`
-- `release_published_at`
-- `updated_at`
-
-### 12.2. Источники
-
-- официальный RPC для latest block;
-- официальный changelog / upgrade instructions для required version;
-- community API как резервный reference block source.
-
-### 12.3. Почему это отдельно
-
-Без общего reference state система будет:
-
-- многократно дергать один и тот же upstream;
-- по-разному считать lag для разных пользователей;
-- хуже масштабироваться.
-
-## 13. Детектор событий
-
-### 13.1. RPC events
-
-Сравнение:
-
+Compare:
 - `is_online`
 - `block_number`
 - `is_syncing`
 - `client_version`
 - `chain_id`
 
-События:
-
+Typical events:
 - `rpc_offline`
 - `rpc_recovered`
 - `rpc_lag_started`
@@ -741,19 +626,17 @@ sequenceDiagram
 - `rpc_syncing_resolved`
 - `rpc_chain_mismatch`
 
-### 13.2. Validator events
+### 12.2. Validator events
 
-Сравнение:
+Compare:
+- set membership
+- status
+- total stake
+- delegator count
+- success rate
+- missed proposals
 
-- membership по сетам;
-- `status`;
-- `total_stake`;
-- `delegator_count`;
-- `success_rate_24h`;
-- `proposals_missed_24h`.
-
-События:
-
+Typical events:
 - `validator_entered_consensus_set`
 - `validator_left_consensus_set`
 - `validator_entered_execution_set`
@@ -763,16 +646,14 @@ sequenceDiagram
 - `validator_delegator_count_changed`
 - `validator_performance_degraded`
 
-### 13.3. Delegator events
+### 12.3. Delegator events
 
-Сравнение:
+Compare:
+- delegations
+- withdrawals
+- total claimable rewards
 
-- `delegations[]`
-- `withdrawals[]`
-- `total_rewards_claimable`
-
-События:
-
+Typical events:
 - `delegation_created`
 - `delegation_increased`
 - `delegation_decreased`
@@ -784,103 +665,86 @@ sequenceDiagram
 - `rewards_stalled`
 - `compound_detected`
 
-## 14. Правила тишины и антиспам
+## 13. Alert delivery rules
 
-### 14.1. Cooldown
+### 13.1. Cooldown
 
-Каждый `alert_rule` содержит cooldown. Например:
+Each alert rule has a cooldown window.
 
-- `rpc_offline`: 10 минут
-- `lag`: 5 минут
-- `stake_drop`: 30 минут
+Examples:
+- `rpc_offline`: 10 minutes
+- `lag`: 5 minutes
+- `stake_drop`: 30 minutes
 
-### 14.2. Recovery logic
+### 13.2. Recovery logic
 
-Если было отправлено:
+Recovery notifications should only be sent after a stable recovery period, not after one transient success.
 
-- `rpc_offline`
+### 13.3. Quiet hours
 
-то после устойчивого восстановления отправляем:
+During quiet hours:
+- events can be buffered;
+- or only critical notifications are sent.
 
-- `rpc_recovered`
+### 13.4. Digest mode
 
-Требование:
+Future optimization:
+- group small stake changes into summaries;
+- send periodic digests instead of many low-value alerts.
 
-- recovery нельзя слать мгновенно после одного успешного ping;
-- нужен configurable grace period.
+## 14. Error handling
 
-### 14.3. Quiet hours
+### 14.1. Network errors
 
-События во время quiet hours:
+For RPC and external APIs:
+- timeout
+- retry 2-3 times
+- exponential backoff
+- source-level circuit breaking if needed
 
-- либо буферизуются;
-- либо отправляются только если `severity=critical`.
+### 14.2. Invalid or partial state
 
-### 14.4. Digest mode
+If a snapshot is invalid:
+- store failed snapshot metadata;
+- do not generate business events from corrupt state;
+- increment source error metrics;
+- escalate internally if source failure becomes persistent.
 
-Для future phase:
+### 14.3. Reference source degradation
 
-- группировать мелкие stake changes;
-- слать сводку раз в N часов.
+If the reference RPC fails:
+- do not instantly mark all monitored RPCs as unhealthy;
+- degrade lag evaluation gracefully;
+- use fallback reference providers where possible.
 
-## 15. Обработка ошибок
+## 15. Security
 
-### 15.1. Сетевые ошибки
+### 15.1. Never store
 
-Для RPC и внешних APIs:
+- private keys
+- seed phrases
+- unnecessary user bearer tokens
 
-- timeout;
-- retry 2-3 раза;
-- exponential backoff;
-- circuit breaker на источник.
+### 15.2. Validate
 
-### 15.2. Неконсистентность данных
+- `rpc_url` must be valid `http` / `https`
+- addresses should be normalized
+- user text must be sanitized
+- Telegram callback data must be validated against internal state
 
-Если snapshot невалиден:
+### 15.3. Secrets
 
-- не генерировать бизнес-событие;
-- сохранить failed snapshot;
-- увеличить error counter;
-- при превышении порога создать internal alert.
-
-### 15.3. Массовая деградация upstream
-
-Если официальный RPC недоступен:
-
-- не помечать все пользовательские RPC как упавшие автоматически;
-- вначале проверить источник reference state;
-- при необходимости активировать fallback provider.
-
-## 16. Безопасность
-
-### 16.1. Что нельзя хранить
-
-- приватные ключи;
-- seed phrases;
-- bearer tokens пользователя без необходимости.
-
-### 16.2. Что валидировать
-
-- `rpc_url` должен быть валидным `http/https`;
-- адреса должны быть checksum-normalized;
-- текстовые поля должны чиститься от control chars;
-- Telegram callback payload должен быть подписан или проверяться по внутреннему state.
-
-### 16.3. Secrets
-
-Через env vars / secret manager:
-
+Environment or secret manager:
 - `TELEGRAM_BOT_TOKEN`
 - `DATABASE_URL`
 - `REDIS_URL`
-- `SENTRY_DSN`
+- optional observability secrets
 
-## 17. Наблюдаемость
+## 16. Observability
 
-### 17.1. Логи
+### 16.1. Logs
 
-Каждый лог должен содержать:
-
+Useful structured fields:
 - `trace_id`
 - `worker_id`
 - `entity_id`
@@ -890,10 +754,9 @@ sequenceDiagram
 - `latency_ms`
 - `result`
 
-### 17.2. Метрики
+### 16.2. Metrics
 
-Нужны метрики:
-
+Suggested metrics:
 - `jobs_processed_total`
 - `jobs_failed_total`
 - `snapshot_duration_ms`
@@ -903,20 +766,17 @@ sequenceDiagram
 - `telegram_delivery_failures_total`
 - `entity_lag_seconds`
 
-### 17.3. Алерты на сам сервис
+### 16.3. Self-monitoring
 
-Нужно мониторить уже сам бот:
+The service itself should eventually be monitored for:
+- scheduler stalled
+- workers not consuming
+- Telegram API failures
+- database latency growth
 
-- воркеры не обрабатывают очередь;
-- Telegram API отвечает ошибками;
-- DB latency растет;
-- scheduler перестал выдавать jobs.
+## 17. Scaling
 
-## 18. Масштабирование
-
-### 18.1. Вертикально
-
-На MVP достаточно:
+### 17.1. MVP shape
 
 - 1 backend instance
 - 1 scheduler
@@ -924,26 +784,24 @@ sequenceDiagram
 - 1 PostgreSQL
 - 1 Redis
 
-### 18.2. Горизонтально
+### 17.2. Horizontal growth
 
-При росте:
+As usage grows:
+- multiple backend instances
+- dedicated worker pools by domain
+- concurrency limits per source
+- lease-based job claims
 
-- несколько bot/backend instances за load balancer;
-- отдельные worker pools на `rpc`, `validator`, `delegator`;
-- lease-based job claiming;
-- ограничение concurrency per source.
+### 17.3. Snapshot retention
 
-### 18.3. Партиционирование
+If snapshot volume grows:
+- partition snapshot tables
+- apply retention policies
+- keep long-term aggregates separately from raw state history
 
-Если вырастет объем snapshots:
+## 18. Deployment model
 
-- партиционировать `entity_snapshots` по месяцу или по `entity_type`;
-- удалять старые raw snapshots по retention policy;
-- хранить long-term aggregates отдельно.
-
-## 19. Развертывание
-
-### 19.1. MVP deployment
+### 18.1. MVP deployment
 
 ```mermaid
 flowchart TD
@@ -965,77 +823,51 @@ flowchart TD
     scheduler --> redis
 ```
 
-### 19.2. Контейнеры
+### 18.2. Containers
 
-- `bot-api`
+- `bot`
+- `api`
 - `worker`
-- `scheduler`
 - `postgres`
 - `redis`
 
-### 19.3. Runtime
+### 18.3. Runtime options
 
-Подойдут:
+- Docker Compose for MVP
+- later: Kubernetes, Nomad, ECS, or another orchestrated environment
 
-- Docker Compose для MVP
-- позже Kubernetes / Nomad / ECS
+## 19. Repository structure
 
-## 20. Предлагаемая структура репозитория
+Recommended shape:
 
 ```text
 app/
   bot/
     handlers/
     keyboards/
-    middlewares/
     states/
   api/
     routes/
     schemas/
   core/
-    config.py
-    logging.py
-    time.py
   db/
     models/
-    repositories/
-    migrations/
   domain/
-    entities/
-    events/
-    rules/
-    services/
   integrations/
     monad/
-      rpc_client.py
-      staking_reader.py
-      dto.py
-    external/
-      gmonads_client.py
-      changelog_reader.py
-  monitors/
-    rpc_monitor.py
-    validator_monitor.py
-    delegator_monitor.py
-  workers/
-    jobs/
-    scheduler.py
-    dispatcher.py
   notifications/
-    renderer.py
-    telegram_sender.py
+  services/
+  workers/
 docs/
   telegram-bot-spec.md
   technical-architecture.md
 ```
 
-## 21. API-контракты между модулями
+## 20. API contracts
 
-### 21.1. Create watch
+### 20.1. Create watch
 
 `POST /v1/watches`
-
-Payload:
 
 ```json
 {
@@ -1046,11 +878,9 @@ Payload:
 }
 ```
 
-### 21.2. Create rule
+### 20.2. Create alert rule
 
 `POST /v1/alert-rules`
-
-Payload:
 
 ```json
 {
@@ -1062,11 +892,9 @@ Payload:
 }
 ```
 
-### 21.3. Get status
+### 20.3. Get watch status
 
 `GET /v1/watches/{id}/status`
-
-Response:
 
 ```json
 {
@@ -1084,68 +912,46 @@ Response:
 }
 ```
 
-## 22. Дорожная карта реализации
+## 21. Delivery roadmap
 
-### 22.1. Stage 1
+### Stage 1
 
-- поднять каркас проекта;
-- реализовать DB schema;
-- подключить Telegram bot;
-- реализовать `/start`, `/add`, `/list`, `/remove`;
-- реализовать `entity_resolver`.
+- project scaffold
+- DB schema
+- Telegram bot skeleton
+- `/start`, `/add`, `/list`
+- entity resolver
 
-### 22.2. Stage 2
+### Stage 2
 
-- реализовать `rpc_client`;
-- реализовать `rpc_monitor`;
-- добавить offline/lag/version alerts;
-- добавить scheduler и snapshots.
+- RPC client
+- RPC monitor
+- offline / lag / version alerts
+- scheduler and snapshot persistence
 
-### 22.3. Stage 3
+### Stage 3
 
-- реализовать `staking_reader`;
-- реализовать `validator_monitor`;
-- реализовать `delegator_monitor`;
-- включить diff engine по staking events.
+- staking reader
+- validator monitor
+- delegator monitor
+- diff-based staking event generation
 
-### 22.4. Stage 4
+### Stage 4
 
-- notification engine;
-- recovery logic;
-- cooldown;
-- quiet hours;
-- observability;
-- admin/internal health endpoints.
+- notification engine
+- recovery logic
+- cooldown and quiet hours
+- observability improvements
 
-## 23. Решения, которые лучше зафиксировать сразу
+## 22. Key decisions worth preserving
 
-### 23.1. Grouping model
+- keep watch grouping support from the start;
+- normalize snapshots before diffing;
+- centralize reference network state;
+- use stable `event_key` values for idempotency;
+- keep monitoring and delivery concerns separated.
 
-Нужно поддержать `watch_group`, иначе одна и та же сущность валидатора, адреса и RPC распадется на три независимых подписки и пользователю будет сложнее управлять системой.
-
-### 23.2. Normalized snapshots
-
-Нельзя сравнивать "сырые" payloads из разных источников напрямую. Нужно хранить единый normalized format для `rpc`, `validator`, `delegator`.
-
-### 23.3. Reference state cache
-
-Эталонный block height и required version должны обновляться централизованно, а не вычисляться в каждом worker отдельно.
-
-### 23.4. Event keys
-
-Если не ввести `event_key` с первого дня, система быстро начнет слать дубли при retries и redeploys.
-
-## 24. Открытые вопросы
-
-Их лучше закрыть до начала реализации monitors:
-
-- какой именно официальный RPC или набор RPC будет эталонным для `reference_network_state`;
-- нужен ли сразу multi-network режим или сначала только `Monad mainnet`;
-- хотим ли в MVP support для групповых Telegram chats;
-- будем ли хранить raw staking payload целиком или только normalized state;
-- какие retention policy выбрать для snapshots и domain events.
-
-## 25. Опорные источники
+## 23. Reference links
 
 - [Monad Staking Overview](https://docs.monad.xyz/reference/staking/overview)
 - [Monad JSON-RPC API Reference](https://docs.monad.xyz/reference/json-rpc/api)

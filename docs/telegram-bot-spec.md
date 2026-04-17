@@ -1,430 +1,297 @@
-# ТЗ: Telegram-бот для мониторинга нод, валидаторов и стейкинга в Monad
+# Product Specification: MonatTGbot
 
-## 1. Назначение продукта
+## 1. Overview
 
-Создать общедоступного Telegram-бота, который позволяет пользователям отслеживать:
+MonatTGbot is a public Telegram bot for monitoring Monad validators, delegators, and RPC endpoints.
 
-- собственные и чужие валидаторы Monad;
-- собственные и чужие публичные ноды / RPC endpoints;
-- события, связанные со стейкингом, делегированием и изменением состояния делегаций;
-- техническое состояние ноды и риски для валидатора.
+The product gives users a simple Telegram-native workflow for:
+- adding a validator, delegator address, or RPC URL to a watchlist;
+- choosing which alerts they care about;
+- receiving notifications when validator state, staking state, or node health changes.
 
-Бот должен быть полезен:
+The product is intended for:
+- validator operators;
+- delegators;
+- infra teams;
+- community users who want to watch public validators or RPC endpoints.
 
-- валидаторам;
-- делегаторам;
-- командам инфраструктуры;
-- пользователям, которые хотят наблюдать за чужими валидаторами или нодами.
+## 2. Product goals
 
-## 2. Цели
+- Make Monad monitoring accessible through Telegram without requiring users to constantly check explorers, dashboards, or RPC endpoints manually.
+- Combine validator monitoring, staking monitoring, and RPC health monitoring in one tool.
+- Support both self-monitoring and third-party public monitoring.
+- Allow granular alert customization without making onboarding too complex.
 
-- Дать простой Telegram-интерфейс для подписки на алерты без необходимости вручную мониторить explorer, RPC и node announcements.
-- Объединить технический мониторинг ноды и продуктовый мониторинг стейкинга в одном инструменте.
-- Позволить пользователю отслеживать как свой объект, так и чужой публичный валидатор/адрес.
-- Поддержать как минимальный публичный сценарий без доступа к серверу, так и расширенный сценарий с RPC endpoint.
+## 3. Non-goals for MVP
 
-## 3. Не-цели первой версии
+- No on-chain transactions from Telegram.
+- No custody features.
+- No private key or seed phrase handling.
+- No full analytics dashboard as part of the first version.
 
-- Не выполняем on-chain транзакции из Telegram-бота.
-- Не храним приватные ключи пользователей.
-- Не берем на себя роль кошелька или кастодиального сервиса.
-- Не строим полноценную аналитическую панель внутри Telegram mini app в MVP.
+## 4. Watch types
 
-## 4. Что пользователь может добавить в бот
+### 4.1. Validator watch
 
-Бот должен поддерживать несколько типов отслеживаемых сущностей.
+Tracked by:
+- `validatorId`
 
-### 4.1. Validator Watch
+Used for:
+- validator activity state;
+- execution / consensus / snapshot set membership;
+- validator stake changes;
+- validator reward-related changes;
+- validator performance-related alerts.
 
-Отслеживание валидатора по `validatorId`.
+### 4.2. Delegator watch
 
-Используется для:
+Tracked by:
+- `0x...` address
 
-- статуса валидатора;
-- активности в валидаторских сетах;
-- stake-related событий;
-- изменений делегаций;
-- performance-алертов.
+Used for:
+- delegation creation and removal;
+- stake increase / decrease;
+- claimable rewards tracking;
+- withdrawal request detection;
+- per-validator delegation tracking for a specific delegator.
 
-### 4.2. Delegator Watch
+### 4.3. RPC watch
 
-Отслеживание делегатора по `address` (`0x...`).
+Tracked by:
+- RPC URL
 
-Используется для:
+Used for:
+- online / offline checks;
+- lag against a reference RPC;
+- sync state checks;
+- client version drift;
+- RPC latency and health-related alerts.
 
-- контроля собственных делегаций;
-- изменений stake;
-- накопления rewards;
-- появления pending undelegation / withdrawal;
-- статуса конкретных позиций делегатора по валидаторам.
+### 4.4. Universal input
 
-### 4.3. Node / RPC Watch
+The bot should accept a raw value and resolve it automatically when possible:
+- `validatorId`
+- `0x...` address
+- `https://...` RPC URL
+- validator page links containing a validator id
 
-Отслеживание ноды по публичному `RPC URL` или health endpoint.
+After resolution, the bot confirms what it understood:
+- validator;
+- delegator;
+- RPC endpoint.
 
-Используется для:
+## 5. Why these identifiers
 
-- доступности ноды;
-- проверки sync status;
-- отставания от сети;
-- проверки версии клиента;
-- технических health-check алертов.
+The product should not rely on a single universal identifier.
 
-### 4.4. Universal Input
+Monitoring entities map naturally to different identifiers:
+- validators use `validatorId`;
+- delegators use `address`;
+- nodes / public endpoints use `rpc_url`.
 
-На этапе UX бот должен принимать "что угодно" и пытаться распознать сущность:
+This model matches Monad staking and RPC semantics better than forcing one generic id shape.
 
-- `validatorId`;
-- `0x...` address;
-- `https://...` RPC URL;
-- ссылку на explorer / validator page.
+## 6. User scenarios
 
-После распознавания бот показывает пользователю, что именно он добавляет:
+### 6.1. Validator operator
 
-- "Это валидатор";
-- "Это адрес делегатора";
-- "Это RPC endpoint".
+The user adds:
+- a validator id;
+- optionally a public RPC URL.
 
-## 5. Почему именно такие идентификаторы
-
-Для Monad staking базовой сущностью является `validatorId`. Официальная документация по staking precompile использует `delegate(validatorId)`, `getValidator(validatorId)`, `getDelegator(validatorId, address)`, `getDelegations(address, startValId)`, `getDelegators(validatorId, startDelegator)` и `getWithdrawalRequest(validatorId, address, withdrawId)`.
-
-Вывод для продукта:
-
-- для валидаторских и stake-алертов основной идентификатор: `validatorId`;
-- для отслеживания делегатора основной идентификатор: `0x-адрес`;
-- для технического health-monitoring основной идентификатор: `RPC URL`.
-
-## 6. Основные пользовательские сценарии
-
-### 6.1. Валидатор хочет следить за своей нодой
-
-Пользователь добавляет:
-
-- `validatorId`;
-- публичный `RPC URL`.
-
-Выбирает алерты:
-
-- offline;
-- lag;
+The user wants alerts for:
+- RPC offline;
+- RPC lag;
 - outdated version;
-- inactive validator;
+- validator leaving active sets;
 - stake changes;
 - delegation changes;
-- rewards anomalies;
+- unusual reward behavior;
 - upgrade reminders.
 
-### 6.2. Делегатор хочет следить за своей позицией
+### 6.2. Delegator
 
-Пользователь добавляет:
+The user adds:
+- a delegator address.
 
-- `0x-адрес`.
-
-Опционально:
-
-- фильтр по одному или нескольким `validatorId`.
-
-Выбирает алерты:
-
-- новая делегация;
-- изменение суммы делегации;
-- undelegate;
-- matured withdrawal;
+The user wants alerts for:
+- new delegation;
+- changed delegation amount;
+- undelegation / withdrawal state;
 - rewards growth;
-- compound executed;
-- validator status changed.
+- validator state changes affecting the delegator.
 
-### 6.3. Пользователь хочет следить за чужим валидатором
+### 6.3. Community watcher
 
-Пользователь добавляет:
+The user adds:
+- a third-party validator id;
+- or a public RPC endpoint.
 
-- `validatorId`.
+The user wants:
+- public visibility into validator / RPC health;
+- total stake movement alerts;
+- active set membership changes;
+- performance degradation signals.
 
-Выбирает алерты:
+## 7. Data sources
 
-- active/inactive;
-- рост/падение total stake;
-- приток/отток делегаторов;
-- performance degradation;
-- missed proposal / low success;
-- выпадение из active set.
+### 7.1. Primary sources
 
-## 7. Источники данных
-
-### 7.1. Официальные и приоритетные источники
-
-- Monad staking precompile через RPC `eth_call`
 - Monad JSON-RPC
-- Monad upgrade instructions / announcements
-- Официальный changelog Monad
-
-### 7.2. Дополнительные публичные источники
-
-- explorer / indexer
-- gmonads public API
-- другие community dashboards
-
-Правило:
-
-- если сигнал можно получить из официального RPC или staking precompile, используем его как основной источник;
-- индексеры и dashboards используем как вспомогательный слой для кэша, обогащения и fallback.
-
-## 8. Алерты: технический мониторинг ноды
-
-### 8.1. Базовые алерты
-
-- Нода недоступна.
-- RPC перестал отвечать.
-- RPC отвечает с ошибкой выше допустимого порога.
-- Нода отстает от сети на `N` блоков.
-- Нода находится в состоянии `eth_syncing`.
-- Слишком долго нет прогресса по блочной высоте.
-- Версия клиента устарела.
-- Приближается обязательное обновление / релиз / revision.
-
-### 8.2. Дополнительные алерты
-
-- Chain ID не совпадает с ожидаемой сетью.
-- Нода переключилась на неожиданную сеть.
-- Слишком частые временные падения RPC.
-- Высокая задержка ответа RPC.
-- Peer count ниже порога.
-- Частые рестарты сервиса.
-- Нода "жива", но отдает явно неактуальные данные.
-
-### 8.3. Доступность по источнику
-
-Публичный RPC достаточен для:
-
-- online/offline;
-- `eth_blockNumber`;
-- `eth_syncing`;
-- `web3_clientVersion`;
-- chain/network validation.
-
-Для peer count, systemd health, CPU, RAM, disk потребуется отдельный агент или приватный exporter. Это не входит в MVP, но должно быть предусмотрено архитектурно.
-
-## 9. Алерты: валидатор
-
-### 9.1. Статус и сеть
-
-- Валидатор появился в execution set.
-- Валидатор выпал из execution set.
-- Валидатор появился в consensus set.
-- Валидатор пропал из consensus set.
-- Валидатор появился в snapshot set.
-- Валидатор сменил статус активности.
-- Валидатор перестал предлагать блоки.
-- Success rate опустился ниже порога.
-- Пропущено слишком много proposals / rounds за период.
-
-### 9.2. Stake-related
-
-- Total stake вырос выше порога.
-- Total stake упал ниже порога.
-- Изменение total stake на `X%` за период.
-- Резкий приток делегаций.
-- Резкий отток делегаций.
-- Изменилось число делегаторов.
-- Валидатор приблизился к порогу выхода из active stake criteria.
-- Валидатор пересек порог участия в active set.
-
-### 9.3. Reward/performance
-
-- Доходность валидатора заметно снизилась относительно baseline.
-- Награды за период аномально низкие.
-- Доля предложенных блоков снизилась.
-
-## 10. Алерты: делегатор / стейкинг / делегации
-
-Это обязательный блок функционала.
-
-### 10.1. По делегатору
-
-- Пользователь впервые делегировал в новый валидатор.
-- Изменилась сумма делегации по валидатору.
-- Изменилась суммарная делегация адреса.
-- Выполнен `undelegate`.
-- Появился новый pending withdrawal request.
-- Withdrawal стал доступен для вывода.
-- Withdrawal был исполнен.
-- Rewards выросли выше заданного порога.
-- Rewards не меняются подозрительно долго.
-- Выполнен `compound`.
-- Делегация упала ниже пользовательского минимального значения.
-- Делегация выросла выше пользовательского порога.
-
-### 10.2. По конкретной связке delegator + validator
-
-- Изменилась активная stake-позиция.
-- Изменилась pending stake-позиция на следующий epoch.
-- Изменилась pending undelegation.
-- Изменилась сумма claimable rewards.
-- Появился новый `withdrawId`.
-- Withdrawal request изменил статус.
-
-### 10.3. По валидатору как объекту делегирования
-
-- У валидатора существенно изменился общий stake.
-- Валидатор выпал из активного набора, а пользователь продолжает быть в нем делегирован.
-- У валидатора резко ухудшился performance profile.
-- Валидатор стал рискованным для делегирования по заданным правилам.
-
-## 11. Что считать "изменением стейка"
-
-В системе должна быть четкая модель типов изменений.
-
-### 11.1. Типы stake-событий
-
-- `delegate_created`
-- `delegate_increased`
-- `delegate_decreased`
-- `undelegate_requested`
-- `withdrawal_pending`
-- `withdrawal_matured`
-- `withdrawal_executed`
-- `rewards_claimable_changed`
-- `rewards_claimed`
-- `rewards_compounded`
-- `validator_total_stake_changed`
-- `delegator_count_changed`
-
-### 11.2. Логика детекта
-
-События определяются сравнением текущего снэпшота и предыдущего:
-
-- stake amount;
-- pending stake;
-- pending unstake;
-- rewards;
-- list of delegations;
-- list of withdrawal requests;
-- validator set membership;
-- aggregate validator stake.
-
-## 12. Параметры алертов, которые пользователь может настроить
-
-### 12.1. Общие настройки
-
-- включить / выключить конкретный алерт;
-- частота проверки;
-- quiet hours;
-- язык уведомлений;
-- сеть: `mainnet` / `testnet` / `devnet`;
-- severity: info / warning / critical.
-
-### 12.2. Для ноды
-
-- lag threshold в блоках;
-- downtime threshold в минутах;
-- response timeout;
-- expected client version;
-- expected chain id.
-
-### 12.3. Для стейкинга
-
-- минимальное изменение суммы делегации в MON;
-- минимальное изменение в процентах;
-- порог rewards;
-- порог total stake валидатора;
-- порог изменения числа делегаторов;
-- подписка только на increase / only decrease / both.
-
-## 13. Команды и UX Telegram-бота
-
-### 13.1. Основные команды
-
-- `/start` — приветствие и выбор сценария.
-- `/add` — добавить объект наблюдения.
-- `/list` — список моих объектов наблюдения.
-- `/alerts` — настройка алертов.
-- `/status` — текущий статус объекта.
-- `/pause` — временно отключить уведомления.
-- `/resume` — включить уведомления обратно.
-- `/remove` — удалить объект наблюдения.
-- `/help` — помощь.
-
-### 13.2. Сценарий `/start`
-
-Бот предлагает кнопки:
-
-- Следить за валидатором
-- Следить за нодой / RPC
-- Следить за делегатором
-- Посмотреть мои подписки
-
-### 13.3. Сценарий `/add`
-
-Шаг 1:
-
-- бот просит вставить `validatorId`, `0x-address`, `RPC URL` или ссылку.
-
-Шаг 2:
-
-- бот распознает тип сущности и показывает превью.
-
-Шаг 3:
-
-- бот предлагает выбрать сеть.
-
-Шаг 4:
-
-- бот показывает список подходящих алертов.
-
-Шаг 5:
-
-- пользователь задает пороги.
-
-Шаг 6:
-
-- бот подтверждает создание подписки.
-
-### 13.4. Карточка статуса
-
-По команде `/status` бот должен уметь показать краткую карточку:
-
-- имя / label;
-- сеть;
-- тип объекта;
-- текущий статус;
-- последняя проверка;
-- ключевые показатели;
-- активные алерты;
-- последнее изменение.
-
-## 14. Формат уведомлений
-
-Уведомления должны быть короткими и actionable.
-
-Примеры:
-
-- `Validator #128 dropped out of consensus set on Monad mainnet.`
+- Monad staking precompile via `eth_call`
+- Monad upgrade instructions
+- Monad changelog / official release information
+
+### 7.2. Secondary sources
+
+- explorers
+- public indexers
+- community dashboards
+- public APIs such as gmonads
+
+Rule:
+- use official RPC and staking state as the primary source when possible;
+- use secondary sources for enrichment, caching, or fallback behavior.
+
+## 8. Alert categories
+
+### 8.1. RPC / node health alerts
+
+- node unavailable
+- RPC offline
+- RPC errors above threshold
+- node lagging behind network by N blocks
+- node stuck in syncing mode
+- no meaningful block progress for too long
+- client version outdated
+- mandatory upgrade approaching
+
+### 8.2. Validator alerts
+
+- validator entered execution set
+- validator left execution set
+- validator entered consensus set
+- validator left consensus set
+- validator entered snapshot set
+- validator status changed
+- validator total stake increased
+- validator total stake dropped
+- validator delegator count changed
+- validator reward-related anomaly
+
+### 8.3. Delegator / staking alerts
+
+- new delegation detected
+- delegation amount changed
+- total delegated amount changed
+- undelegation requested
+- new withdrawal request detected
+- withdrawal became available
+- withdrawal changed
+- claimable rewards changed
+- rewards stalled unexpectedly
+
+## 9. User-configurable alert parameters
+
+### 9.1. Common settings
+
+- enable / disable per alert type
+- check frequency
+- quiet hours
+- language
+- network: `mainnet`, `testnet`, `devnet`
+- severity: `info`, `warning`, `critical`
+
+### 9.2. RPC-specific
+
+- lag threshold in blocks
+- downtime threshold
+- response timeout
+- expected client version
+- expected chain id
+
+### 9.3. Staking-specific
+
+- minimum absolute stake change
+- minimum percentage change
+- rewards threshold
+- validator total stake threshold
+- delegator count threshold
+- increase-only / decrease-only / both
+
+## 10. Telegram bot UX
+
+### 10.1. Core commands
+
+- `/start`
+- `/add`
+- `/list`
+- `/status`
+- `/check`
+- `/alerts`
+- `/help`
+
+Additional configuration commands may include:
+- `/alertset`
+- `/alerton`
+- `/alertoff`
+- `/remove`
+- `/pause`
+- `/resume`
+
+### 10.2. `/start`
+
+The bot should present a simple entry point:
+- watch a validator
+- watch a delegator
+- watch an RPC endpoint
+- view existing watches
+
+### 10.3. `/add`
+
+Expected flow:
+1. user sends validator id, address, RPC URL, or validator link
+2. bot resolves the entity type
+3. bot confirms the parsed entity
+4. bot selects or confirms network
+5. bot creates watch and default alert rules
+6. user can review or customize alerts
+
+### 10.4. `/status`
+
+The bot should show a compact watch summary:
+- label
+- network
+- type
+- current status
+- last check time
+- key metrics
+- active alert rules
+- latest notable event
+
+## 11. Notification format
+
+Notifications should be short and actionable.
+
+Examples:
+- `Validator #128 left the consensus set on Monad mainnet.`
 - `RPC offline for 5 minutes: https://example-rpc.xyz`
-- `Your delegation to validator #128 decreased by 12,500 MON.`
-- `Withdrawal #4 for validator #128 is now available to withdraw.`
+- `Delegation to validator #128 decreased by 12,500 MON.`
+- `Withdrawal #4 for validator #128 is now available.`
 - `Client version mismatch: current v0.13.1, expected v0.14.0.`
 
-Каждое уведомление должно содержать:
+Each notification should include when relevant:
+- event type
+- object
+- network
+- new value
+- previous value
+- timestamp
+- action buttons
 
-- тип события;
-- объект;
-- сеть;
-- новое значение;
-- прошлое значение, если применимо;
-- timestamp;
-- кнопки действий.
+## 12. Data model
 
-### 14.1. Кнопки в уведомлении
-
-- Открыть статус
-- Изменить пороги
-- Отключить этот алерт
-- Открыть explorer
-
-## 15. Модель данных
-
-### 15.1. User
+### 12.1. User
 
 - `id`
 - `telegram_user_id`
@@ -432,21 +299,21 @@
 - `timezone`
 - `created_at`
 
-### 15.2. WatchedEntity
+### 12.2. WatchedEntity
 
 - `id`
 - `user_id`
-- `entity_type` = `validator | delegator | rpc`
+- `entity_type`
 - `network`
 - `label`
-- `validator_id` nullable
-- `address` nullable
-- `rpc_url` nullable
+- `validator_id`
+- `address`
+- `rpc_url`
 - `is_active`
 - `created_at`
 - `updated_at`
 
-### 15.3. AlertRule
+### 12.3. AlertRule
 
 - `id`
 - `user_id`
@@ -459,7 +326,7 @@
 - `cooldown_seconds`
 - `config_json`
 
-### 15.4. EntitySnapshot
+### 12.4. EntitySnapshot
 
 - `id`
 - `entity_id`
@@ -467,19 +334,18 @@
 - `payload_json`
 - `hash`
 
-### 15.5. AlertEvent
+### 12.5. DomainEvent
 
 - `id`
 - `entity_id`
-- `alert_rule_id`
 - `event_type`
-- `status` = `new | sent | suppressed | resolved`
+- `status`
 - `title`
 - `message`
 - `payload_json`
 - `created_at`
 
-### 15.6. DeliveryLog
+### 12.6. DeliveryLog
 
 - `id`
 - `alert_event_id`
@@ -488,188 +354,75 @@
 - `delivery_status`
 - `sent_at`
 
-## 16. Архитектура продукта
+## 13. Polling expectations
 
-### 16.1. Компоненты
+Suggested default ranges:
+- RPC health: every 30-60 seconds
+- validator state: every 1-5 minutes
+- delegator state: every 2-10 minutes
+- upgrade metadata: every 15-60 minutes
 
-- Telegram Bot API слой
-- Backend API / workers
-- Polling scheduler
-- State diff engine
-- Notification engine
-- DB
-- RPC/indexer adapters
+## 14. Anti-spam rules
 
-### 16.2. Логические модули
+- cooldown per alert type
+- deduplication of identical events
+- recovery notifications after confirmed recovery
+- optional grouping of small stake changes into digests
 
-- `entity_resolver`
-- `network_client`
-- `staking_reader`
-- `validator_monitor`
-- `delegator_monitor`
-- `rpc_monitor`
-- `diff_detector`
-- `alert_dispatcher`
-- `telegram_ui`
+## 15. Quality requirements
 
-## 17. Логика опроса данных
+- alerts must be idempotent
+- retries must be safe
+- checks must be logged
+- failed RPC calls should retry with backoff
+- source adapters should be replaceable
+- false-positive rate should be kept low for critical alerts
 
-### 17.1. Частоты
+## 16. MVP priorities
 
-- RPC health: каждые 30-60 секунд
-- block lag: каждые 30-60 секунд
-- validator state: каждые 1-5 минут
-- delegations / rewards / withdrawals: каждые 2-10 минут
-- upgrade / release checks: каждые 15-60 минут
+### MVP
 
-### 17.2. Антиспам логика
+- add validator id, delegator address, and RPC URL
+- validator, delegator, and RPC watches
+- offline alert
+- lag alert
+- outdated version alert
+- validator active-set alert
+- stake change alert
+- delegation change alert
+- withdrawal-related alert
+- rewards threshold alert
+- `/start`, `/add`, `/list`, `/status`, `/alerts`
 
-- cooldown per alert type;
-- дедупликация идентичных событий;
-- уведомление о восстановлении состояния после critical-события;
-- группировка мелких stake-изменений в summary.
+### Phase 2
 
-## 18. Бизнес-логика детекта stake-событий
+- grouped digest notifications
+- explorer deep links
+- trend-based anomaly detection
+- multi-user watchlists
+- shared public watch pages
 
-### 18.1. Для адреса делегатора
+### Phase 3
 
-На каждой итерации:
+- private node agent
+- deeper system metrics
+- peer count / service health monitoring
+- team workspaces
+- web dashboard
 
-- получить список делегаций адреса;
-- для каждой делегации получить подробное состояние;
-- сравнить с прошлым состоянием;
-- проверить withdrawal requests;
-- вычислить изменения;
-- сгенерировать события.
+## 17. Recommended stack
 
-### 18.2. Для валидатора
-
-На каждой итерации:
-
-- получить состояние валидатора;
-- получить aggregate stake;
-- при необходимости получить список делегаторов;
-- сравнить membership по сетам;
-- вычислить приток/отток stake;
-- сгенерировать события.
-
-## 19. Приоритеты реализации
-
-### 19.1. MVP
-
-- Добавление `validatorId`, `address`, `RPC URL`
-- Подписки на валидатор, делегатора, RPC
-- Offline alert
-- Lag alert
-- Version outdated alert
-- Active/inactive validator alert
-- Total stake changed alert
-- Delegation changed alert
-- Undelegate / withdrawal matured alert
-- Rewards threshold alert
-- Команды `/start`, `/add`, `/list`, `/status`, `/alerts`, `/remove`
-
-### 19.2. Phase 2
-
-- Explorer deep links
-- Grouped digest notifications
-- Risk scoring валидатора
-- Trend-based anomaly detection
-- Multi-user watchlists
-- Shared public watch pages
-- Mini App / dashboard
-
-### 19.3. Phase 3
-
-- Private node agent
-- System metrics
-- Peer count and systemd monitoring
-- Paid tiers / team workspaces
-- Web dashboard
-
-## 20. Требования к качеству
-
-- Бот должен устойчиво работать при большом числе подписок.
-- Все алерты должны быть идемпотентны.
-- Повторная отправка одного и того же события без реального изменения состояния недопустима.
-- Все проверки должны быть логируемы.
-- Неуспешные RPC-вызовы должны ретраиться с backoff.
-- Источники данных должны быть заменяемы через adapter layer.
-
-## 21. Ограничения и продуктовые риски
-
-- Не все данные о ноде доступны из публичного RPC.
-- Для части технических метрик нужен приватный агент или exporter.
-- Некоторые stake-изменения могут проявляться с epoch delay, и UX должен это объяснять.
-- Monad staking precompile имеет особенности: view-like методы вызываются через `CALL`, а не `STATICCALL`.
-- Для большого числа отслеживаемых валидаторов список делегаторов может быть дорогим по времени и RPC-нагрузке.
-
-## 22. Объяснение для пользователя внутри продукта
-
-В боте должны быть краткие подсказки:
-
-- изменения по стейкингу могут применяться не мгновенно, а с epoch delay;
-- undelegation и withdraw это разные этапы;
-- не все технические алерты доступны без публичного RPC;
-- для более глубокого мониторинга ноды позже можно будет подключить агент.
-
-## 23. Рекомендуемый стек реализации
-
-Вариант для быстрого MVP:
-
+For a practical MVP:
 - Python
 - `aiogram`
 - `FastAPI`
 - `SQLAlchemy`
 - `PostgreSQL`
-- `APScheduler` или Celery/Redis
+- `Redis`
+- `APScheduler` or queue-based workers
 - `httpx`
 
-Альтернатива:
-
-- TypeScript
-- `grammY` / `telegraf`
-- `NestJS`
-- `Prisma`
-- `PostgreSQL`
-- `BullMQ`
-
-## 24. KPI MVP
-
-- Пользователь может добавить объект наблюдения менее чем за 1 минуту.
-- Не менее 95% критических алертов доставляются в Telegram менее чем за 60 секунд после детекта.
-- False positive rate по critical-алертам не выше согласованного порога.
-- Пользователь может различать валидаторские, node и stake-события без обучения.
-
-## 25. Что реализовать первым делом
-
-Первая итерация разработки должна включать:
-
-- сущности БД;
-- Telegram flow для добавления объектов;
-- адаптер чтения RPC;
-- адаптер чтения staking state;
-- scheduler;
-- diff engine;
-- отправку уведомлений;
-- базовый UI настройки порогов.
-
-## 26. Ключевое продуктовое решение
-
-Бот не должен опираться на один универсальный "id". Вместо этого продуктовая модель должна быть такой:
-
-- валидатор отслеживается по `validatorId`;
-- делегатор отслеживается по `address`;
-- нода отслеживается по `RPC URL`;
-- один пользователь может связать эти сущности в одну логическую карточку, например:
-  - `Label: My Monad Validator`
-  - `validatorId: 128`
-  - `address: 0xabc...`
-  - `rpc_url: https://rpc.example.com`
-
-Это даст корректную поддержку и node-alerts, и stake-alerts, и delegation-alerts.
-
-## 27. Источники
+## 18. Reference links
 
 - Monad Staking Overview: https://docs.monad.xyz/reference/staking/overview
 - Monad JSON-RPC API Reference: https://docs.monad.xyz/reference/json-rpc/api
